@@ -4,7 +4,7 @@
 // Tray build output IS this folder's VRCMetadata-gui.exe (the plain VRCMetadata.exe
 // is the headless build, from console_main.zig), not a copy in Downloads or anywhere
 // else. Rebuild in place:
-//   zig build-exe main.zig -O ReleaseSmall --subsystem windows -femit-bin=VRCMetadata-gui.exe
+//   zig build-exe main.zig -O ReleaseSmall -fsingle-threaded --subsystem windows -femit-bin=VRCMetadata-gui.exe
 const std = @import("std");
 // Tray-only status log. Imported from tray code paths exclusively; the headless
 // build never references it (see log.zig).
@@ -60,6 +60,15 @@ const WIN32_FIND_DATAW = extern struct {
     reserved1: u32,
     name: [260]u16,
     alt_name: [14]u16,
+};
+
+const WIN32_FILE_ATTRIBUTE_DATA = extern struct {
+    attrs: u32,
+    ftCreation: FILETIME,
+    ftAccess: FILETIME,
+    ftWrite: FILETIME,
+    size_high: u32,
+    size_low: u32,
 };
 
 const Guid = extern struct { a: u32, b: u16, c: u16, d: [8]u8 };
@@ -153,8 +162,8 @@ extern "kernel32" fn GetCurrentProcessId() callconv(.C) u32;
 extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?*anyopaque) callconv(.C) *anyopaque;
 extern "kernel32" fn ReadFile(*anyopaque, [*]u8, u32, *u32, ?*anyopaque) callconv(.C) c_int;
 extern "kernel32" fn WriteFile(*anyopaque, [*]const u8, u32, *u32, ?*anyopaque) callconv(.C) c_int;
-extern "kernel32" fn SetFilePointerEx(*anyopaque, i64, ?*i64, u32) callconv(.C) c_int;
 extern "kernel32" fn GetFileSizeEx(*anyopaque, *i64) callconv(.C) c_int;
+extern "kernel32" fn GetFileAttributesExW([*:0]const u16, u32, *WIN32_FILE_ATTRIBUTE_DATA) callconv(.C) c_int;
 extern "kernel32" fn CloseHandle(?*anyopaque) callconv(.C) c_int;
 extern "kernel32" fn MoveFileExW([*:0]const u16, [*:0]const u16, u32) callconv(.C) c_int;
 extern "kernel32" fn DeleteFileW([*:0]const u16) callconv(.C) c_int;
@@ -556,9 +565,17 @@ fn parseLine(line_in: []const u8) bool { // true = camera line (path stashed)
 var line_buf: [16384]u8 = undefined;
 var line_buf_len: usize = 0;
 
+// Line tags sit right after the fixed-width "YYYY.MM.DD HH:MM:SS Level  -  "
+// prefix (offset 34 today). Searching only the head of the line rejects the
+// bulk of the log without scanning each line to its end.
+const TAG_SPAN: usize = 64;
+
+fn hasTag(line: []const u8, tag: []const u8) bool {
+    return std.mem.indexOf(u8, line[0..@min(line.len, TAG_SPAN)], tag) != null;
+}
+
 fn feedOneLine(line: []const u8) bool {
-    if (std.mem.indexOf(u8, line, "[Behaviour]") == null and
-        std.mem.indexOf(u8, line, "[VRC Camera]") == null) return false;
+    if (!hasTag(line, "[Behaviour]") and !hasTag(line, "[VRC Camera]")) return false;
     return parseLine(line);
 }
 
@@ -589,7 +606,7 @@ fn feedBytes(b: []const u8, on_cam: ?*const fn () void, stop_at: i64) bool {
                         if (ep > stop_at) return false;
                     }
                 }
-                if (std.mem.indexOf(u8, line, "[Behaviour]") != null) _ = parseLine(line);
+                if (hasTag(line, "[Behaviour]")) _ = parseLine(line);
             } else if (feedOneLine(line)) {
                 if (on_cam) |cb| cb();
             }
@@ -623,6 +640,24 @@ fn readExact(h: *anyopaque, buf: []u8) bool {
         off += got;
     }
     return true;
+}
+
+const OVERLAPPED = extern struct {
+    internal: usize = 0,
+    internal_high: usize = 0,
+    offset: u32,
+    offset_high: u32,
+    h_event: ?*anyopaque = null,
+};
+
+// Positioned read: the offset rides in an OVERLAPPED, so there is no separate
+// SetFilePointerEx call per read. Returns bytes read (0 = EOF or error).
+fn readAt(h: *anyopaque, off: i64, buf: []u8) u32 {
+    const u: u64 = @bitCast(off);
+    var ov = OVERLAPPED{ .offset = @truncate(u), .offset_high = @truncate(u >> 32) };
+    var got: u32 = 0;
+    if (ReadFile(h, buf.ptr, @intCast(buf.len), &got, @ptrCast(&ov)) == 0) return 0;
+    return got;
 }
 
 fn skipBytes(h: *anyopaque, count: u32) bool {
@@ -1004,25 +1039,22 @@ const SENTINEL_SIZE: u64 = 0xFFFF_FFFF_FFFF_FFFE; // size-agnostic claim (camera
 var proc_hash = [_]u64{0} ** PROC_SLOTS;
 var proc_next: usize = 0;
 
-fn isProcessed(path_utf8: []const u8, size: u64) bool {
-    const h = fnv1a(path_utf8, size);
+// Callers hash once (fnv1a) and probe with the hash, so a path checked under
+// both its size and the sentinel is hashed twice, not four times.
+fn procHas(h: u64) bool {
     for (proc_hash) |ph| {
         if (ph == h) return true;
     }
     return false;
 }
 
-fn markProcessed(path_utf8: []const u8, size: u64) void {
-    const h = fnv1a(path_utf8, size);
-    for (proc_hash) |ph| {
-        if (ph == h) return;
-    }
+fn procAdd(h: u64) void {
+    if (procHas(h)) return;
     proc_hash[proc_next] = h;
     proc_next = (proc_next + 1) % PROC_SLOTS;
 }
 
-fn unmarkProcessed(path_utf8: []const u8, size: u64) void {
-    const h = fnv1a(path_utf8, size);
+fn procDel(h: u64) void {
     for (&proc_hash) |*ph| {
         if (ph.* == h) ph.* = 0;
     }
@@ -1072,20 +1104,90 @@ fn resolveDirs() bool {
 var live_name: [64]u8 = [_]u8{0} ** 64;
 var live_name_len: usize = 0;
 var live_off: i64 = 0;
+// The followed log stays open between ticks: reopening it every second cost a
+// CreateFileW/CloseHandle pair (path parse + AV filter drivers) per tick.
+// FILE_SHARE_ALL includes delete, so VRChat can still rotate or remove it.
+var live_h: ?*anyopaque = null;
 var rbuf: [16384]u8 = undefined; // log read window
-var quiet_ticks: u8 = 0;
+var quiet_ms: u32 = 0; // time since the followed log last grew
 
 // Called from feedBytes for every [VRC Camera] line, session state as of that line.
 fn onCameraLine() void {
     if (camera_path_len == 0) return;
     const path = camera_path[0..camera_path_len];
-    if (isProcessed(path, SENTINEL_SIZE)) return;
-    markProcessed(path, SENTINEL_SIZE);
+    const hs = fnv1a(path, SENTINEL_SIZE);
+    if (procHas(hs)) return;
+    procAdd(hs);
     switch (tagPhoto(path, session.players[0..session.nplayers], false)) {
         .tagged => reportTagged(),
         .skipped => {}, // already tagged or not a VRChat photo: keep the claim
-        .failed => unmarkProcessed(path, SENTINEL_SIZE), // e.g. file still locked: let the scan retry
+        .failed => procDel(hs), // e.g. file still locked: let the scan retry
     }
+}
+
+// Reads buf.len bytes at off; false on a short read.
+fn readFull(h: *anyopaque, off: i64, buf: []u8) bool {
+    var o: usize = 0;
+    while (o < buf.len) {
+        const got = readAt(h, off + @as(i64, @intCast(o)), buf[o..]);
+        if (got == 0) return false;
+        o += got;
+    }
+    return true;
+}
+
+// Feeds [from, fsz) of a log through feedBytes. Returns the offset reached and
+// whether feedBytes stopped early (replay passed stop_at).
+fn feedRange(h: *anyopaque, from: i64, fsz: i64, on_cam: ?*const fn () void, stop_at: i64) struct { off: i64, stopped: bool } {
+    var off = from;
+    while (off < fsz) {
+        const want: usize = @intCast(@min(@as(i64, rbuf.len), fsz - off));
+        const got = readAt(h, off, rbuf[0..want]);
+        if (got == 0) break;
+        off += got;
+        if (!feedBytes(rbuf[0..got], on_cam, stop_at)) return .{ .off = off, .stopped = true };
+    }
+    return .{ .off = off, .stopped = false };
+}
+
+const JOIN = "Joining wrld_";
+
+// Start of the line holding a JOIN match at `at`, if that line is one replay
+// would parse (a [Behaviour] line) and, with stop_at != 0, is not stamped after it.
+fn joinLineStart(h: *anyopaque, at: i64, stop_at: i64) ?i64 {
+    var win: [512]u8 = undefined; // the line prefix before "Joining" is ~50 bytes
+    const ws: i64 = @max(0, at - @as(i64, win.len));
+    const head = win[0..@intCast(at - ws)];
+    if (!readFull(h, ws, head)) return null;
+    const ls: usize = if (std.mem.lastIndexOfScalar(u8, head, '\n')) |nl| nl + 1 else if (ws == 0) 0 else return null;
+    const prefix = head[ls..];
+    if (!hasTag(prefix, "[Behaviour]")) return null;
+    if (stop_at != 0 and prefix.len >= 19) {
+        if (parseTs(prefix[0..19])) |ep| {
+            if (ep > stop_at) return null;
+        }
+    }
+    return ws + @as(i64, @intCast(ls));
+}
+
+// Offset of the last world-join line, reading the log backwards. Joining resets
+// the world and roster, so replaying from there gives the same session state as
+// replaying the whole file, without reading the hours of log before it.
+fn findLastJoin(h: *anyopaque, fsz: i64, stop_at: i64) ?i64 {
+    var end: i64 = fsz;
+    while (end > 0) {
+        const start: i64 = @max(0, end - @as(i64, rbuf.len));
+        const len: usize = @intCast(end - start);
+        if (!readFull(h, start, rbuf[0..len])) return null;
+        var hi: usize = len;
+        while (std.mem.lastIndexOf(u8, rbuf[0..hi], JOIN)) |p| {
+            if (joinLineStart(h, start + @as(i64, @intCast(p)), stop_at)) |ls| return ls;
+            hi = p;
+        }
+        if (start == 0) break;
+        end = start + JOIN.len - 1; // overlap: a match across the block edge lands whole in the next block
+    }
+    return null;
 }
 
 // Tail read from live_off to EOF on an already-open handle.
@@ -1094,16 +1196,7 @@ fn tailRead(h: *anyopaque, fsz: i64) void {
         live_off = 0;
         line_buf_len = 0;
     }
-    var off = live_off;
-    while (off < fsz) {
-        const want: u32 = @intCast(@min(@as(i64, rbuf.len), fsz - off));
-        if (SetFilePointerEx(h, off, null, 0) == 0) break;
-        var got: u32 = 0;
-        if (ReadFile(h, &rbuf, want, &got, null) == 0 or got == 0) break;
-        _ = feedBytes(rbuf[0..got], &onCameraLine, 0);
-        off += got; // camera line: partial reads before it already consumed; rest re-scanned next tick
-        live_off = off;
-    }
+    live_off = feedRange(h, live_off, fsz, &onCameraLine, 0).off;
 }
 
 fn openLive(name: []const u8) ?*anyopaque {
@@ -1112,34 +1205,46 @@ fn openLive(name: []const u8) ?*anyopaque {
     return openR(fp);
 }
 
-fn tailTick() void {
+fn closeLive() void {
+    if (live_h) |h| _ = CloseHandle(h);
+    live_h = null;
+}
+
+fn liveHandle() ?*anyopaque {
+    if (live_h == null and live_name_len != 0) live_h = openLive(live_name[0..live_name_len]);
+    return live_h;
+}
+
+// elapsed_ms: time since the previous tick. Returns true when the followed log
+// grew (VRChat is active), which keeps the tick at its fast rate.
+fn tailTick(elapsed_ms: u32) bool {
     // Fast path: the file we already follow grew. Enumerating the whole log dir
     // was this app's only recurring cost, and VRChat never prunes logs, so that
     // dir grows without bound (measured 26 ms per scan at 3000 files, cold; a
     // 1 Hz scan cost 0.42% of a core). A file that stops growing is the only
-    // rotation signal, so the slow path still runs on quiet ticks — once every
-    // 30 s: a rotated log is re-read from offset 0, so the delay costs no tags.
-    if (live_name_len != 0) {
-        if (openLive(live_name[0..live_name_len])) |h| {
-            defer _ = CloseHandle(h);
-            var fsz: i64 = 0;
-            if (GetFileSizeEx(h, &fsz) != 0 and fsz != live_off) {
-                quiet_ticks = 0;
-                tailRead(h, fsz);
-                return;
-            }
-            quiet_ticks +%= 1;
-            if (quiet_ticks < 30) return;
-            quiet_ticks = 0;
+    // rotation signal, so the slow path still runs after 30 s without growth:
+    // a rotated log is re-read from offset 0, so the delay costs no tags.
+    if (liveHandle()) |h| {
+        var fsz: i64 = 0;
+        if (GetFileSizeEx(h, &fsz) == 0) {
+            closeLive();
+        } else if (fsz != live_off) {
+            quiet_ms = 0;
+            tailRead(h, fsz);
+            return true;
+        } else {
+            quiet_ms +|= elapsed_ms;
+            if (quiet_ms < 30_000) return false;
+            quiet_ms = 0;
         }
     }
 
     var pat: [PATH_U8]u8 = undefined;
-    const sp = std.fmt.bufPrint(&pat, "{s}\\output_log_*.txt", .{log_dir[0..log_dir_len]}) catch return;
+    const sp = std.fmt.bufPrint(&pat, "{s}\\output_log_*.txt", .{log_dir[0..log_dir_len]}) catch return false;
     _ = utf8ToU16(&u16_a, sp);
     var fd = std.mem.zeroes(WIN32_FIND_DATAW);
     const hfind = FindFirstFileW(@as([*:0]u16, @ptrCast(&u16_a)), &fd);
-    if (@intFromPtr(hfind) == INVALID_PTR) return;
+    if (@intFromPtr(hfind) == INVALID_PTR) return false;
     defer _ = FindClose(hfind);
 
     var best: [64]u8 = undefined;
@@ -1162,46 +1267,62 @@ fn tailTick() void {
             best_len = l;
         }
     }
-    if (best_len == 0) return;
+    if (best_len == 0) return false;
 
     const switched = best_len != live_name_len or !std.mem.eql(u8, live_name[0..live_name_len], best[0..best_len]);
     if (switched) {
         const rotation = live_name_len != 0; // first attach = seed pass (no camera tags)
+        closeLive();
         @memcpy(live_name[0..best_len], best[0..best_len]);
         live_name_len = best_len;
         live_off = 0;
         line_buf_len = 0;
         if (!rotation) {
-            var full: [PATH_U8]u8 = undefined;
-            const fp = std.fmt.bufPrint(&full, "{s}\\{s}", .{ log_dir[0..log_dir_len], best[0..best_len] }) catch return;
-            const h = openR(fp) orelse return;
-            defer _ = CloseHandle(h);
+            const h = liveHandle() orelse return false;
             var fsz: i64 = 0;
             if (GetFileSizeEx(h, &fsz) == 0) fsz = 0;
-            var off: i64 = 0;
-            while (off < fsz) {
-                const want: u32 = @intCast(@min(@as(i64, rbuf.len), fsz - off));
-                if (SetFilePointerEx(h, off, null, 0) == 0) break;
-                var got: u32 = 0;
-                if (ReadFile(h, &rbuf, want, &got, null) == 0 or got == 0) break;
-                _ = feedBytes(rbuf[0..got], null, 0);
-                off += got;
-            }
+            // Seed from the last world join only: everything before it is reset by it.
+            const from = findLastJoin(h, fsz, 0) orelse 0;
+            _ = feedRange(h, from, fsz, null, 0);
             live_off = fsz;
             line_buf_len = 0;
         }
     }
 
-    const h = openLive(live_name[0..live_name_len]) orelse return;
-    defer _ = CloseHandle(h);
+    const h = liveHandle() orelse return false;
     var fsz: i64 = 0;
-    if (GetFileSizeEx(h, &fsz) == 0) return;
+    if (GetFileSizeEx(h, &fsz) == 0) return false;
+    const grew = fsz != live_off;
     tailRead(h, fsz);
+    return grew;
+}
+
+// ---------------------------------------------------------------- tick
+
+// Tick backoff: 1 s while the log is growing, 5 s once it has been quiet for
+// 10 s (VRChat idle or closed). Both quiet-time counters run on elapsed time,
+// so the 30 s rotation check and the 60 s photo scan keep their periods.
+const TICK_FAST_MS: u32 = 1000;
+const TICK_SLOW_MS: u32 = 5000;
+const IDLE_BEFORE_SLOW_MS: u32 = 10_000;
+var tick_ms: u32 = TICK_FAST_MS;
+var idle_ms: u32 = 0;
+var scan_ms: u32 = 0;
+
+// One tick of work, shared by both builds. Returns the delay until the next one.
+fn tick() u32 {
+    const grew = tailTick(tick_ms);
+    scan_ms += tick_ms;
+    if (scan_ms >= 60_000) {
+        scan_ms = 0;
+        scanPhotos();
+    }
+    idle_ms = if (grew) 0 else idle_ms +| tick_ms;
+    tick_ms = if (idle_ms >= IDLE_BEFORE_SLOW_MS) TICK_SLOW_MS else TICK_FAST_MS;
+    return tick_ms;
 }
 
 // ---------------------------------------------------------------- fallback scan
-
-var scan_counter: u32 = 0;
 
 fn scanPhotos() void {
     scanDirPhotos("."); // VRChat saves screenshots directly in the photo dir
@@ -1224,8 +1345,24 @@ fn scanPhotos() void {
         if (nl == 0 or nl > 200) continue;
         const l = u16ToU8(&dname, fd.name[0..nl]);
         if (std.mem.eql(u8, dname[0..l], ".") or std.mem.eql(u8, dname[0..l], "..")) continue;
+        if (!dirChangedSinceStart(dname[0..l])) continue;
         scanDirPhotos(dname[0..l]);
     }
+}
+
+// VRChat files photos into month folders and never prunes them, so listing
+// every PNG of every month each minute grew without bound. Creating, renaming
+// or deleting a file updates its folder's last-write time, so a folder older
+// than start_filetime holds no photo this run could tag. The time is read from
+// the folder itself (GetFileAttributesExW): the copy FindFirstFileW returns
+// comes from the parent's index and can lag. On any error the folder is scanned.
+fn dirChangedSinceStart(sub: []const u8) bool {
+    var full: [PATH_U8]u8 = undefined;
+    const fp = std.fmt.bufPrint(&full, "{s}\\{s}", .{ photo_dir[0..photo_dir_len], sub }) catch return true;
+    _ = utf8ToU16(&u16_b, fp);
+    var ad: WIN32_FILE_ATTRIBUTE_DATA = undefined;
+    if (GetFileAttributesExW(@ptrCast(&u16_b), 0, &ad) == 0) return true; // 0 = GetFileExInfoStandard
+    return ftU64(ad.ftWrite) >= start_filetime;
 }
 
 fn scanDirPhotos(sub: []const u8) void {
@@ -1258,15 +1395,17 @@ fn scanDirPhotos(sub: []const u8) void {
         else
             std.fmt.bufPrint(&full, "{s}\\{s}\\{s}", .{ photo_dir[0..photo_dir_len], sub, fname[0..l] }) catch continue;
         const size: u64 = (@as(u64, fd.size_high) << 32) | fd.size_low;
-        if (isProcessed(fp, size) or isProcessed(fp, SENTINEL_SIZE)) continue;
-        markProcessed(fp, size); // claim before tagging
+        const h_size = fnv1a(fp, size);
+        const h_any = fnv1a(fp, SENTINEL_SIZE);
+        if (procHas(h_size) or procHas(h_any)) continue;
+        procAdd(h_size); // claim before tagging
         switch (tagPhoto(fp, session.players[0..session.nplayers], false)) {
             .tagged => {
-                markProcessed(fp, SENTINEL_SIZE); // write changed the size; sentinel claim is size-agnostic
+                procAdd(h_any); // write changed the size; sentinel claim is size-agnostic
                 reportTagged();
             },
             .skipped => {},
-            .failed => unmarkProcessed(fp, size), // locked/mid-write: retry next scan
+            .failed => procDel(h_size), // locked/mid-write: retry next scan
         }
     }
 }
@@ -1457,13 +1596,10 @@ const quit_name: [*:0]const u16 = &[_:0]u16{ 'V', 'R', 'C', 'M', 'e', 't', 'a', 
 fn wndproc(h: ?*anyopaque, msg: u32, w: usize, l: isize) callconv(.C) isize {
     switch (msg) {
         WM_TIMER => {
-            tailTick();
-            scan_counter += 1;
-            if (scan_counter >= 60) {
-                scan_counter = 0;
-                scanPhotos();
-            }
+            const prev = tick_ms;
+            const next = tick();
             updateTooltip();
+            if (next != prev) _ = SetTimer(h, TIMER_TICK, next, null); // same id: replaces the timer
             return 0;
         },
         WM_USER, WM_CONTEXTMENU => {
@@ -1580,26 +1716,42 @@ fn replayLogs(stop_at: i64, window_secs: i64) void {
             }
         }
     }
-    // Stop replaying as soon as a log line passes the photo's own timestamp.
-    const stop: i64 = if (stop_at != 0) stop_at else 0x7FFF_FFFF_FFFF;
-    for (0..nn) |i| {
-        var full: [PATH_U8]u8 = undefined;
-        const fp = std.fmt.bufPrint(&full, "{s}\\{s}", .{ log_dir[0..log_dir_len], names[i][0..lens[i]] }) catch continue;
-        const h = openR(fp) orelse continue;
+    // Start at the newest world join at or before the stop time: joining resets
+    // world and roster, so nothing before it can affect the result. Searching
+    // backwards reads only the tail of the log instead of up to a day of it.
+    // Logs whose name stamp (their start time) is after the photo hold only
+    // later lines, so --tag skips them here. No join found = replay everything.
+    var first_i: usize = 0;
+    var first_off: i64 = 0;
+    var photo_stamp: [20]u8 = undefined;
+    const ps: []const u8 = if (stop_at != 0) logNameStamp(stop_at, &photo_stamp) else "";
+    var k = nn;
+    while (k > 0) {
+        k -= 1;
+        const nm = names[k][0..lens[k]];
+        if (ps.len != 0 and std.mem.lessThan(u8, ps, nm[11 .. nm.len - 4])) continue;
+        const h = openLive(nm) orelse continue;
         defer _ = CloseHandle(h);
         var fsz: i64 = 0;
         if (GetFileSizeEx(h, &fsz) == 0) continue;
-        var off: i64 = 0;
-        var stopped = false;
-        while (off < fsz and !stopped) {
-            const want: u32 = @intCast(@min(@as(i64, rbuf.len), fsz - off));
-            if (SetFilePointerEx(h, off, null, 0) == 0) break;
-            var got: u32 = 0;
-            if (ReadFile(h, &rbuf, want, &got, null) == 0 or got == 0) break;
-            off += got;
-            if (!feedBytes(rbuf[0..got], null, stop)) stopped = true;
+        if (findLastJoin(h, fsz, stop_at)) |off| {
+            first_i = k;
+            first_off = off;
+            break;
         }
-        if (stopped) break;
+    }
+
+    // Stop replaying as soon as a log line passes the photo's own timestamp.
+    const stop: i64 = if (stop_at != 0) stop_at else 0x7FFF_FFFF_FFFF;
+    line_buf_len = 0;
+    for (first_i..nn) |i| {
+        const h = openLive(names[i][0..lens[i]]) orelse continue;
+        defer _ = CloseHandle(h);
+        var fsz: i64 = 0;
+        if (GetFileSizeEx(h, &fsz) == 0) continue;
+        const from: i64 = if (i == first_i) first_off else 0;
+        if (feedRange(h, from, fsz, null, stop).stopped) break;
+        closeLive(); // the tail must follow the file replay ended on
         @memcpy(live_name[0..lens[i]], names[i][0..lens[i]]);
         live_name_len = lens[i];
         live_off = fsz;
@@ -1649,14 +1801,9 @@ fn headlessRun() void {
     replayLogs(0, 86400); // seed roster from last 24h of logs
 
     while (true) {
-        const r = WaitForSingleObject(quit, 1000);
+        const r = WaitForSingleObject(quit, tick_ms);
         if (r == WAIT_OBJECT_0 or r == WAIT_FAILED) break;
-        tailTick();
-        scan_counter += 1;
-        if (scan_counter >= 60) {
-            scan_counter = 0;
-            scanPhotos();
-        }
+        _ = tick();
     }
 }
 
@@ -1668,14 +1815,18 @@ fn requestQuit() bool {
 
 // ---------------------------------------------------------------- main
 
+var argv_mem: [16384]u8 = undefined; // UTF-16 -> UTF-8 command line + slice table
+
 pub fn main() void {
     if (!resolveDirs()) {
         std.debug.print("failed to resolve dirs\n", .{});
         return;
     }
 
-    const argv_arena = std.heap.page_allocator;
-    const argv_list = std.process.argsAlloc(argv_arena) catch return;
+    // Arguments go into a fixed static buffer: page_allocator committed a page
+    // for them that stayed allocated for the life of the process.
+    var argv_fba = std.heap.FixedBufferAllocator.init(&argv_mem);
+    const argv_list = std.process.argsAlloc(argv_fba.allocator()) catch return;
     const a1: []const u8 = if (argv_list.len > 1) argv_list[1] else "";
     const a2: []const u8 = if (argv_list.len > 2) argv_list[2] else "";
 
@@ -1980,7 +2131,7 @@ test "tailTick: non-ASCII output_log_* name skipped (64-byte name buffers)" {
     log_dir[0] = '.';
     log_dir_len = 1;
     live_name_len = 0;
-    tailTick(); // guard: file skipped, best_len stays 0
+    _ = tailTick(1000); // guard: file skipped, best_len stays 0
     std.fs.cwd().deleteFile(nm) catch {};
 }
 
@@ -2150,4 +2301,159 @@ test "replayLogs: stale logs are filtered by name, so the newest log still repla
     replayLogs(parseTs("2026.11.16 10:00:05").?, 259200);
     try std.testing.expectEqualStrings("wrld_t", session.world_id[0..session.world_id_len]);
     try std.testing.expectEqual(@as(u16, 1), session.nplayers);
+}
+
+// ---------------------------------------------------------------- efficiency-path tests
+
+fn writeLog(dir: []const u8, name: []const u8, body: []const u8) !void {
+    var p: [128]u8 = undefined;
+    const fp = try std.fmt.bufPrint(&p, "{s}\\{s}", .{ dir, name });
+    const f = try std.fs.cwd().createFile(fp, .{});
+    defer f.close();
+    try f.writeAll(body);
+}
+
+fn useLogDir(dir: []const u8) void {
+    @memcpy(log_dir[0..dir.len], dir);
+    log_dir_len = dir.len;
+    live_name_len = 0;
+    line_buf_len = 0;
+    closeLive();
+    session = Session{};
+}
+
+fn resetLogDir() void {
+    closeLive();
+    log_dir[0] = '.';
+    log_dir_len = 1;
+    live_name_len = 0;
+    line_buf_len = 0;
+    session = Session{};
+}
+
+const L_FILL = "2026.11.16 10:00:30 Log        -  [Behaviour] filler line that matches no event\n";
+
+test "findLastJoin: replay from the last join gives the same session as a full replay" {
+    const dir = "vrctag_logs_j";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makeDir(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    var body = std.ArrayList(u8).init(std.testing.allocator);
+    defer body.deinit();
+    try body.appendSlice("2026.11.16 10:00:00 Log        -  [Behaviour] Joining wrld_old:1~region(eu)\n");
+    try body.appendSlice("2026.11.16 10:00:01 Log        -  [Behaviour] OnPlayerJoined Gone (usr_gone)\n");
+    for (0..600) |_| try body.appendSlice(L_FILL); // > 3 read blocks
+    try body.appendSlice("2026.11.16 10:01:00 Log        -  [Behaviour] Joining wrld_new:2~region(us)\n");
+    try body.appendSlice("2026.11.16 10:01:01 Log        -  [Behaviour] OnPlayerJoined A (usr_a)\n");
+    try body.appendSlice("2026.11.16 10:01:02 Log        -  [Behaviour] OnPlayerJoined B (usr_b)\n");
+    for (0..400) |_| try body.appendSlice(L_FILL);
+    try body.appendSlice("2026.11.16 10:02:00 Log        -  [Behaviour] OnPlayerLeft A (usr_a)\n");
+    try writeLog(dir, "output_log_2026-11-16_09-59-00.txt", body.items);
+
+    useLogDir(dir);
+    defer resetLogDir();
+    _ = feedBytes(body.items, null, 0x7FFF_FFFF_FFFF);
+    const full = session;
+    session = Session{};
+    line_buf_len = 0;
+    replayLogs(parseTs("2026.11.16 10:05:00").?, 259200);
+    try std.testing.expectEqualStrings(full.world_id[0..full.world_id_len], session.world_id[0..session.world_id_len]);
+    try std.testing.expectEqualStrings("wrld_new", session.world_id[0..session.world_id_len]);
+    try std.testing.expectEqualStrings("2~region(us)", session.instance[0..session.instance_len]);
+    try std.testing.expectEqual(full.nplayers, session.nplayers);
+    try std.testing.expectEqual(@as(u16, 1), session.nplayers);
+    try std.testing.expectEqualStrings("usr_b", session.players[0].id[0..session.players[0].id_len]);
+    try std.testing.expectEqual(@as(i64, @intCast(body.items.len)), live_off); // tail resumes at EOF
+}
+
+test "findLastJoin: --tag ignores joins after the photo and logs started after it" {
+    const dir = "vrctag_logs_k";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makeDir(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    try writeLog(dir, "output_log_2026-11-16_09-00-00.txt", "2026.11.16 09:00:00 Log        -  [Behaviour] Joining wrld_a:1\n" ++
+        "2026.11.16 09:00:01 Log        -  [Behaviour] OnPlayerJoined P (usr_p)\n" ++
+        "2026.11.16 10:00:00 Log        -  [Behaviour] Joining wrld_b:1\n");
+    try writeLog(dir, "output_log_2026-11-16_11-00-00.txt", "2026.11.16 11:00:00 Log        -  [Behaviour] Joining wrld_c:1\n");
+
+    useLogDir(dir);
+    defer resetLogDir();
+    replayLogs(parseTs("2026.11.16 09:30:00").?, 259200);
+    try std.testing.expectEqualStrings("wrld_a", session.world_id[0..session.world_id_len]);
+    try std.testing.expectEqual(@as(u16, 1), session.nplayers);
+}
+
+test "findLastJoin finds a match straddling a read-block edge" {
+    const dir = "vrctag_logs_s";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makeDir(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    const join = "2026.11.16 10:00:00 Log        -  [Behaviour] Joining wrld_edge:1\n";
+    const jpos = std.mem.indexOf(u8, join, JOIN).?;
+    var path: [128]u8 = undefined;
+    const fp = try std.fmt.bufPrint(&path, "{s}\\output_log_2026-11-16_10-00-00.txt", .{dir});
+    useLogDir(dir);
+    defer resetLogDir();
+    // Tail length after the match start sweeps across the block edge (rbuf.len from EOF).
+    var tail_len: usize = rbuf.len - 20;
+    while (tail_len < rbuf.len + 20) : (tail_len += 1) {
+        var body = std.ArrayList(u8).init(std.testing.allocator);
+        defer body.deinit();
+        try body.appendNTimes('\n', 100);
+        const line_start = body.items.len;
+        try body.appendSlice(join);
+        const after = body.items.len - (line_start + jpos); // bytes from match start to here
+        if (tail_len > after) try body.appendNTimes('x', tail_len - after);
+        const f = try std.fs.cwd().createFile(fp, .{});
+        try f.writeAll(body.items);
+        f.close();
+        const h = openR(fp).?;
+        defer _ = CloseHandle(h);
+        try std.testing.expectEqual(@as(?i64, @intCast(line_start)), findLastJoin(h, @intCast(body.items.len), 0));
+    }
+}
+
+test "tailTick: first attach seeds from the last join and keeps the log open" {
+    const dir = "vrctag_logs_t";
+    std.fs.cwd().deleteTree(dir) catch {};
+    try std.fs.cwd().makeDir(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    try writeLog(dir, "output_log_2026-11-16_10-00-00.txt", "2026.11.16 10:00:00 Log        -  [Behaviour] Joining wrld_x:1\n" ++
+        "2026.11.16 10:00:01 Log        -  [Behaviour] OnPlayerJoined Q (usr_q)\n");
+    useLogDir(dir);
+    defer resetLogDir();
+    _ = tailTick(1000);
+    try std.testing.expect(live_h != null);
+    try std.testing.expectEqualStrings("wrld_x", session.world_id[0..session.world_id_len]);
+    try std.testing.expectEqual(@as(u16, 1), session.nplayers);
+    try std.testing.expect(!tailTick(1000)); // no growth
+}
+
+test "tick backs off to the slow rate once the log is quiet" {
+    resetLogDir();
+    defer {
+        tick_ms = TICK_FAST_MS;
+        idle_ms = 0;
+        scan_ms = 0;
+    }
+    tick_ms = TICK_FAST_MS;
+    idle_ms = 0;
+    scan_ms = 0;
+    var last: u32 = 0;
+    for (0..IDLE_BEFORE_SLOW_MS / TICK_FAST_MS) |_| last = tick();
+    try std.testing.expectEqual(TICK_SLOW_MS, last);
+}
+
+test "dirChangedSinceStart follows the folder's own write time" {
+    std.fs.cwd().deleteTree("vrctag_month") catch {};
+    try std.fs.cwd().makeDir("vrctag_month");
+    defer std.fs.cwd().deleteTree("vrctag_month") catch {};
+    photo_dir[0] = '.';
+    photo_dir_len = 1;
+    const saved = start_filetime;
+    defer start_filetime = saved;
+    start_filetime = 0;
+    try std.testing.expect(dirChangedSinceStart("vrctag_month"));
+    start_filetime = 0xFFFF_FFFF_FFFF_FFFF;
+    try std.testing.expect(!dirChangedSinceStart("vrctag_month"));
 }

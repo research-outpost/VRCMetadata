@@ -1,7 +1,7 @@
 // Console (headless) build of VRCMetadata: the same tagging engine with no window,
 // no tray icon and no user32/shell32/gdi32 imports.
 //
-//   zig build-exe console_main.zig -O ReleaseSmall --subsystem windows -femit-bin=VRCMetadata.exe
+//   zig build-exe console_main.zig -O ReleaseSmall -fsingle-threaded --subsystem windows -femit-bin=VRCMetadata.exe
 //
 // `--subsystem windows` keeps it truly silent: no console window and no
 // conhost.exe (which cost ~6 MB of working set). It writes NOTHING — no log file,

@@ -37,8 +37,8 @@ see what it is doing.
 Zig 0.14.1, from this folder:
 
 ```
-zig build-exe console_main.zig -O ReleaseSmall --subsystem windows -femit-bin=VRCMetadata.exe
-zig build-exe main.zig         -O ReleaseSmall --subsystem windows -femit-bin=VRCMetadata-gui.exe
+zig build-exe console_main.zig -O ReleaseSmall -fsingle-threaded --subsystem windows -femit-bin=VRCMetadata.exe
+zig build-exe main.zig         -O ReleaseSmall -fsingle-threaded --subsystem windows -femit-bin=VRCMetadata-gui.exe
 ```
 
 ## Licence
